@@ -60,6 +60,8 @@ struct BookDetailView: View {
     @State private var isOpeningSourceReviews = false
     @State private var isReviewSheetPresented = false
     @State private var showsCoverPicker = false
+    /// 点封面放大看完整原图（详情页的封面位都做了裁切）。
+    @State private var showsCoverViewer = false
     private let autoPresentSourceSwitch: Bool
     /// 书架上的阅读器请求换源时推入本页：换源成功后交回结果，由书架原地换掉下面那个阅读器，
     /// 而不是在本页上再推一个新阅读器（那样返回会回到换源前的旧阅读器）。
@@ -90,6 +92,7 @@ struct BookDetailView: View {
                         .allowsHitTesting(false)
                 }
             }
+            .overlay { coverViewerOverlay }
             .task(id: bookshelfNotice) {
                 guard bookshelfNotice != nil else { return }
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -155,6 +158,83 @@ struct BookDetailView: View {
                 }
             }
             #endif
+    }
+
+    // MARK: - 封面大图
+
+    /// 详情页的封面位都按版式裁切（铺满 + clipped），大图封面会被切掉一截。
+    /// 点封面叠一层黑底浮层显示整幅原图，再点一下返回。
+    /// 用 overlay 而不是 `fullScreenCover`：iOS 16 上新开 presentation 容易牵连导航，浮层最稳。
+    @ViewBuilder
+    private var coverViewerOverlay: some View {
+        if showsCoverViewer, let detail = viewModel.displayDetail {
+            GeometryReader { proxy in
+                ZStack {
+                    Color.black
+                    DecodedCoverImageView(
+                        sourceID: detail.sourceID,
+                        coverURL: detail.cover,
+                        localPath: viewModel.customCoverLocalPath,
+                        width: proxy.size.width,
+                        height: proxy.size.height,
+                        cornerRadius: 0,
+                        showsSpine: false,
+                        contentMode: .fit
+                    ) {
+                        ProgressView()
+                            .tint(.white)
+                    }
+                    VStack {
+                        HStack {
+                            Spacer()
+                            Button { setCoverViewer(false) } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 34, height: 34)
+                                    .background(Circle().fill(Color.white.opacity(0.16)))
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.horizontal, 16)
+                            .padding(.top, 8)
+                            .accessibilityLabel("关闭封面大图")
+                            .accessibilityIdentifier("detail.coverViewer.close")
+                        }
+                        Spacer()
+                        if viewModel.isInBookshelf {
+                            Button {
+                                setCoverViewer(false)
+                                showsCoverPicker = true
+                            } label: {
+                                Text("更换封面")
+                                    .appFont(size: 14, weight: .semibold)
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 18)
+                                    .frame(height: 38)
+                                    .background(Capsule().fill(Color.white.opacity(0.16)))
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.bottom, 24)
+                            .accessibilityIdentifier("detail.coverViewer.changeCover")
+                        }
+                    }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture { setCoverViewer(false) }
+            }
+            .ignoresSafeArea()
+            .transition(.opacity)
+            .zIndex(1)
+            .accessibilityAddTraits(.isModal)
+        }
+    }
+
+    private func setCoverViewer(_ visible: Bool) {
+        if reduceMotion {
+            showsCoverViewer = visible
+        } else {
+            withAnimation(.easeOut(duration: 0.2)) { showsCoverViewer = visible }
+        }
     }
 
     private var bodyContent: some View {
@@ -486,23 +566,15 @@ struct BookDetailView: View {
         }
         .frame(width: width, height: yelanSpreadHeroHeight, alignment: .top)
         .clipped()
-        .accessibilityHidden(true)
 
-        return Group {
-            if viewModel.isInBookshelf {
-                Button {
-                    showsCoverPicker = true
-                } label: {
-                    image.contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("更换封面")
-                .accessibilityIdentifier("detail.changeCover.button")
-            } else {
-                image
-            }
-        }
-        .bookCoverAnchor(detailCoverAnchorID)
+        return image
+            .contentShape(Rectangle())
+            .onTapGesture { setCoverViewer(true) }
+            .accessibilityElement()
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel("查看封面大图")
+            .accessibilityIdentifier("detail.coverViewer.open")
+            .bookCoverAnchor(detailCoverAnchorID)
     }
 
     /// 书名区压暗强度：日间封面偏亮，要多补一点；夜间已经有暗色雾。
@@ -671,7 +743,7 @@ struct BookDetailView: View {
                 .modifier(DengxiaLiftedShadow())
                 .bookCoverAnchor(detailCoverAnchorID)
                 .contentShape(Rectangle())
-                .onTapGesture { if viewModel.isInBookshelf { showsCoverPicker = true } }
+                .onTapGesture { setCoverViewer(true) }
             .padding(.top, 70)
             Text(detail.displayTitle)
                 .kerning(2)
@@ -729,9 +801,9 @@ struct BookDetailView: View {
         .frame(maxWidth: .infinity)
     }
 
-    /// 悬浮顶栏：左「‹ 返回」，右侧圆形「⋯」（切换书源 / 加入书架）。
+    /// 悬浮顶栏：左「‹ 返回」，右侧书评入口（如有）与圆形「⋯」更多菜单。
     private var inkTopBar: some View {
-        HStack {
+        HStack(spacing: 8) {
             UnifiedBackButton(
                 title: roundTopBar ? nil : "返回",
                 style: roundTopBar ? .glassmorphic : .standard,
@@ -743,8 +815,6 @@ struct BookDetailView: View {
 
             Spacer()
 
-            // 「切换书源」在书源卡片里，「加入书架」在下方操作按钮里，顶栏不再放 ⋯ 菜单。
-            // 书评入口只在书源提供书评时保留在右上角。
             if hasReviewsEntry {
                 UnifiedToolButton(
                     icon: "text.bubble",
@@ -754,9 +824,64 @@ struct BookDetailView: View {
                 }
                 .accessibilityLabel(reviewButtonTitle)
             }
+
+            detailMoreMenu(glassmorphic: true)
         }
         .padding(.horizontal, 16)
         .padding(.top, 2)
+    }
+
+    private func detailMoreMenu(glassmorphic: Bool) -> some View {
+        Menu {
+            Menu {
+                ForEach(BookReadingModeOverride.allCases) { mode in
+                    Button {
+                        Task {
+                            await viewModel.setReadingModeOverride(mode)
+                            bookshelfNotice = mode == .auto
+                                ? String(localized: "已恢复自动识别阅读模式")
+                                : String(localized: "已切换为\(mode.title)模式")
+                        }
+                    } label: {
+                        if viewModel.readingModeOverride == mode {
+                            Label(mode.title, systemImage: "checkmark")
+                        } else {
+                            Text(mode.title)
+                        }
+                    }
+                    .accessibilityIdentifier("detail.readingMode.\(mode.rawValue)")
+                }
+            } label: {
+                Label("阅读模式", systemImage: "book.closed")
+            }
+            .accessibilityIdentifier("detail.readingMode.menu")
+        } label: {
+            Image(systemName: glassmorphic ? "ellipsis" : "ellipsis.circle")
+                .font(.system(size: 18, weight: glassmorphic ? .semibold : .medium))
+                .foregroundStyle(glassmorphic ? InkPaper.ink : AppPalette.navigationTint)
+                .frame(
+                    width: glassmorphic ? 40 : nil,
+                    height: glassmorphic ? 40 : nil,
+                    alignment: .center
+                )
+                .frame(
+                    minWidth: AppControlMetrics.minimumTouchTarget,
+                    minHeight: AppControlMetrics.minimumTouchTarget
+                )
+                .background {
+                    if glassmorphic {
+                        Circle()
+                            .fill(InkPaper.surface.opacity(0.6))
+                            .background {
+                                Circle()
+                                    .fill(.ultraThinMaterial)
+                            }
+                    }
+                }
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("更多")
+        .accessibilityIdentifier("detail.more.menu")
     }
 
     /// 封面在左；右侧从顶部起依次为：书名、作者、类别、状态，各占一行。
@@ -773,7 +898,7 @@ struct BookDetailView: View {
             .bookCoverAnchor(detailCoverAnchorID)
             .shadow(color: .black.opacity(appearance.heroCoverShadowOpacity), radius: appearance.heroCoverShadowRadius, x: 0, y: appearance.heroCoverShadowY)
             .contentShape(Rectangle())
-            .onTapGesture { if viewModel.isInBookshelf { showsCoverPicker = true } }
+            .onTapGesture { setCoverViewer(true) }
 
             VStack(alignment: .leading, spacing: 8) {
                 Text(detail.displayTitle)
@@ -1051,13 +1176,17 @@ struct BookDetailView: View {
             }
             .accessibilityIdentifier("detail.back.button")
         } trailing: {
-            if hasReviewsEntry {
-                Button(action: openReviews) {
-                    Label(reviewButtonTitle, systemImage: "text.bubble")
-                        .appFont(size: 15)
-                        .frame(minHeight: 44)
+            HStack(spacing: 4) {
+                if hasReviewsEntry {
+                    Button(action: openReviews) {
+                        Label(reviewButtonTitle, systemImage: "text.bubble")
+                            .appFont(size: 15)
+                            .frame(minHeight: 44)
+                    }
+                    .accessibilityIdentifier(reviewContext == nil ? "detail.legado.reviews" : "detail.xbs.reviews")
                 }
-                .accessibilityIdentifier(reviewContext == nil ? "detail.legado.reviews" : "detail.xbs.reviews")
+
+                detailMoreMenu(glassmorphic: false)
             }
         }
     }
@@ -1074,7 +1203,7 @@ struct BookDetailView: View {
             )
             .bookCoverAnchor(detailCoverAnchorID)
             .contentShape(Rectangle())
-            .onTapGesture { if viewModel.isInBookshelf { showsCoverPicker = true } }
+            .onTapGesture { setCoverViewer(true) }
             VStack(alignment: .leading, spacing: 6) {
                 Text(detail.displayTitle)
                     .appFont(size: 18, weight: .semibold)
